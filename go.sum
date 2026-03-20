@@ -1,0 +1,4 @@
+github.com/sbinet/go-hdf5 v0.0.0-20170101193951-f747bbf37277 h1:+nB9Qrh+hXBW1jIYTNinR6QbKZ/SDJ9UlEfDmLsZFnU=
+github.com/sbinet/go-hdf5 v0.0.0-20170101193951-f747bbf37277/go.mod h1:lAllWC8yd0QD2mpf1TPezt4w9Ai0b4K1t538G4mnoT4=
+golang.org/x/image v0.37.0 h1:ZiRjArKI8GwxZOoEtUfhrBtaCN+4b/7709dlT6SSnQA=
+golang.org/x/image v0.37.0/go.mod h1:/3f6vaXC+6CEanU4KJxbcUZyEePbyKbaLoDOe4ehFYY=
