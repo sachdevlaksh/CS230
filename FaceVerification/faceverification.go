@@ -18,8 +18,13 @@ import (
 type FVVerifier struct {
 	// ImageSize is the square resize length used for all face images.
 	ImageSize int
-	// Database maps identity name -> enrolled embedding.
-	Database map[string][]float64
+	// Database maps identity name -> all enrolled embeddings for KNN.
+	Database map[string][][]float64
+}
+
+type fvNeighbor struct {
+	Label string
+	Score float64
 }
 
 // fvL2Normalize scales a vector to unit length.
@@ -137,7 +142,7 @@ func fvListImageFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-// EnrollIdentity builds one identity template by averaging multiple image embeddings.
+// EnrollIdentity stores every embedding for one identity for KNN matching.
 func (v *FVVerifier) EnrollIdentity(identity string, imagePaths []string) error {
 	if len(imagePaths) == 0 {
 		return nil
@@ -150,17 +155,7 @@ func (v *FVVerifier) EnrollIdentity(identity string, imagePaths []string) error 
 		}
 		embs = append(embs, emb)
 	}
-
-	avg := make([]float64, len(embs[0]))
-	for _, e := range embs {
-		for i := range e {
-			avg[i] += e[i]
-		}
-	}
-	for i := range avg {
-		avg[i] /= float64(len(embs))
-	}
-	v.Database[identity] = fvL2Normalize(avg)
+	v.Database[identity] = embs
 	return nil
 }
 
@@ -186,9 +181,52 @@ func (v *FVVerifier) EnrollDirectory(root string) error {
 	return nil
 }
 
-// Verify checks a query image against one claimed identity using a threshold.
-func (v *FVVerifier) Verify(imagePath, claimedID string, threshold float64) (bool, float64, error) {
-	reference, ok := v.Database[claimedID]
+func (v *FVVerifier) knnNeighbors(query []float64, k int) []fvNeighbor {
+	neighbors := make([]fvNeighbor, 0)
+	for id, refs := range v.Database {
+		for _, ref := range refs {
+			neighbors = append(neighbors, fvNeighbor{Label: id, Score: fvCosineSimilarity(query, ref)})
+		}
+	}
+
+	sort.Slice(neighbors, func(i, j int) bool {
+		return neighbors[i].Score > neighbors[j].Score
+	})
+
+	if k < 1 {
+		k = 1
+	}
+	if k > len(neighbors) {
+		k = len(neighbors)
+	}
+	return neighbors[:k]
+}
+
+func (v *FVVerifier) knnVote(neighbors []fvNeighbor) (string, float64) {
+	counts := map[string]int{}
+	scoreSums := map[string]float64{}
+	for _, n := range neighbors {
+		counts[n.Label]++
+		scoreSums[n.Label] += n.Score
+	}
+
+	bestID := ""
+	bestCount := -1
+	bestAvg := -1.0
+	for id, count := range counts {
+		avg := scoreSums[id] / float64(count)
+		if count > bestCount || (count == bestCount && avg > bestAvg) {
+			bestID = id
+			bestCount = count
+			bestAvg = avg
+		}
+	}
+	return bestID, bestAvg
+}
+
+// Verify checks a query image against one claimed identity using KNN + threshold.
+func (v *FVVerifier) Verify(imagePath, claimedID string, threshold float64, k int) (bool, float64, error) {
+	_, ok := v.Database[claimedID]
 	if !ok {
 		return false, 0, fmt.Errorf("unknown identity: %s", claimedID)
 	}
@@ -196,12 +234,28 @@ func (v *FVVerifier) Verify(imagePath, claimedID string, threshold float64) (boo
 	if err != nil {
 		return false, 0, err
 	}
-	score := fvCosineSimilarity(query, reference)
-	return score >= threshold, score, nil
+	neighbors := v.knnNeighbors(query, k)
+	predictedID, _ := v.knnVote(neighbors)
+
+	claimedCount := 0
+	claimedSum := 0.0
+	for _, n := range neighbors {
+		if n.Label == claimedID {
+			claimedCount++
+			claimedSum += n.Score
+		}
+	}
+	claimedScore := 0.0
+	if claimedCount > 0 {
+		claimedScore = claimedSum / float64(claimedCount)
+	}
+
+	accepted := predictedID == claimedID && claimedScore >= threshold
+	return accepted, claimedScore, nil
 }
 
-// Identify returns the closest identity match and its similarity score.
-func (v *FVVerifier) Identify(imagePath string) (string, float64, error) {
+// Identify returns KNN-voted identity and average vote score.
+func (v *FVVerifier) Identify(imagePath string, k int) (string, float64, error) {
 	if len(v.Database) == 0 {
 		return "", 0, fmt.Errorf("database is empty")
 	}
@@ -209,15 +263,8 @@ func (v *FVVerifier) Identify(imagePath string) (string, float64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	bestID := ""
-	bestScore := -1.0
-	for id, ref := range v.Database {
-		score := fvCosineSimilarity(query, ref)
-		if score > bestScore {
-			bestID = id
-			bestScore = score
-		}
-	}
+	neighbors := v.knnNeighbors(query, k)
+	bestID, bestScore := v.knnVote(neighbors)
 	return bestID, bestScore, nil
 }
 
@@ -227,6 +274,7 @@ func main() {
 	verifyImage := flag.String("verify-image", "", "Query image path")
 	claimID := flag.String("claim-id", "", "Claimed identity")
 	threshold := flag.Float64("threshold", 0.75, "Verification threshold")
+	k := flag.Int("k", 3, "Number of neighbors for KNN")
 	size := flag.Int("size", 96, "Resize side length")
 	flag.Parse()
 
@@ -235,13 +283,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	verifier := FVVerifier{ImageSize: *size, Database: map[string][]float64{}}
+	verifier := FVVerifier{ImageSize: *size, Database: map[string][][]float64{}}
 	if err := verifier.EnrollDirectory(*enrollDir); err != nil {
 		fmt.Println("Enrollment error:", err)
 		os.Exit(1)
 	}
 
-	id, score, err := verifier.Identify(*verifyImage)
+	id, score, err := verifier.Identify(*verifyImage, *k)
 	if err != nil {
 		fmt.Println("Identify error:", err)
 		os.Exit(1)
@@ -249,7 +297,7 @@ func main() {
 	fmt.Printf("Best match: %s (score=%.4f)\n", id, score)
 
 	if *claimID != "" {
-		ok, s, verr := verifier.Verify(*verifyImage, *claimID, *threshold)
+		ok, s, verr := verifier.Verify(*verifyImage, *claimID, *threshold, *k)
 		if verr != nil {
 			fmt.Println("Verify error:", verr)
 			os.Exit(1)

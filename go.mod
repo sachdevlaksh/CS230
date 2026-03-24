@@ -1,4 +1,4 @@
-module cs230
+module ml-workbench
 
 go 1.25.0
 
